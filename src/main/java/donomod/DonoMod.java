@@ -13,7 +13,7 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.resources.Identifier;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.ItemStack;
@@ -34,6 +34,8 @@ public class DonoMod implements ClientModInitializer {
         Pattern.compile("^[^:]{0,30}?" + NAME + " (?:has )?(?:paid|sent|gave) you " + AMOUNT, Pattern.CASE_INSENSITIVE),
         Pattern.compile("^[^:]{0,30}?(?:received|got) " + AMOUNT + " from " + NAME, Pattern.CASE_INSENSITIVE)));
     private boolean showAlerts = true, showGoal = true, showTop = true, openMenu = false;
+    private boolean sound = true, particles = true;
+    private double min = 0;
     private double goal = 1e9, total = 0;
     private final Map<String, Double> top = new HashMap<>();
     private final Deque<String[]> queue = new ArrayDeque<>();
@@ -100,6 +102,7 @@ public class DonoMod implements ClientModInitializer {
         if (mult > 1) s = s.substring(0, s.length() - 1);
         double v;
         try { v = Double.parseDouble(s) * mult; } catch (NumberFormatException e) { return; }
+        if (v < min) return;
         total += v;
         top.merge(name, v, Double::sum);
         queue.add(new String[]{name, fmt(v), Double.toString(v)});
@@ -109,8 +112,8 @@ public class DonoMod implements ClientModInitializer {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null) return;
         boolean big = v >= 1e6;
-        mc.player.playSound(big ? SoundEvents.TOTEM_USE : SoundEvents.PLAYER_LEVELUP, 1f, 1f);
-        mc.particleEngine.createTrackingEmitter(mc.player,
+        if (sound) mc.player.playSound(big ? SoundEvents.TOTEM_USE : SoundEvents.PLAYER_LEVELUP, 1f, 1f);
+        if (particles) mc.particleEngine.createTrackingEmitter(mc.player,
             big ? ParticleTypes.TOTEM_OF_UNDYING : ParticleTypes.FIREWORK, 30);
     }
 
@@ -149,6 +152,14 @@ public class DonoMod implements ClientModInitializer {
         float pop = Math.min(1f, t / 0.35f);
         float size = 3f * pop + (float) Math.sin(pop * Math.PI) * 1.2f;
         var pose = g.pose();
+        for (int i = 0; i < 12; i++) {
+            pose.pushMatrix();
+            pose.translate(cx, cy);
+            pose.rotate(t * 0.8f + i * 0.5236f);
+            g.fill(14, -3, (int) (45 * pop), 3, 0x66FFC83C);
+            g.fill((int) (45 * pop), -1, (int) (70 * pop), 1, 0x33FFE08A);
+            pose.popMatrix();
+        }
         // عملات تتطاير من الصندوق
         ItemStack coin = new ItemStack(Items.GOLD_INGOT);
         for (int i = 0; i < 18; i++) {
@@ -169,26 +180,66 @@ public class DonoMod implements ClientModInitializer {
         g.drawCenteredString(font, "+ " + current[0], cx, cy + 32, 0xFFFFFFFF);
     }
 
+    private record Card(String title, String value, boolean on, Runnable action) {}
+
     private class Menu extends Screen {
         Menu() { super(Component.literal("Streamer")); }
 
-        @Override
-        protected void init() {
-            int x = width / 2 - 100, y = height / 2 - 60;
-            add(x, y, "التنبيهات: " + state(showAlerts), () -> showAlerts = !showAlerts);
-            add(x, y + 24, "هدف البث: " + state(showGoal), () -> showGoal = !showGoal);
-            add(x, y + 48, "أكبر الداعمين: " + state(showTop), () -> showTop = !showTop);
-            add(x, y + 72, "تصفير المجموع", () -> { total = 0; top.clear(); queue.clear(); current = null; });
-            add(x, y + 96, "تجربة", () -> donate("Test", "500K"));
+        private List<Card> cards() {
+            return List.of(
+                toggle("تنبيهات الدعم", showAlerts, () -> showAlerts = !showAlerts),
+                toggle("الصوت", sound, () -> sound = !sound),
+                toggle("هدف البث", showGoal, () -> showGoal = !showGoal),
+                toggle("أكثر الداعمين", showTop, () -> showTop = !showTop),
+                toggle("تأثيرات الجزيئات", particles, () -> particles = !particles),
+                new Card("مبلغ الهدف", "$" + fmt(goal), true, () -> goal = goal >= 1e10 ? 1e6 : goal * 10),
+                new Card("أقل مبلغ", "$" + fmt(min), true, () -> min = min >= 1e6 ? 0 : min == 0 ? 1e3 : min * 10),
+                new Card("مجموع الدعم", "$" + fmt(total), true, () -> {}),
+                new Card("تجربة", "$500K", true, () -> { donate("Test", "500K"); onClose(); }),
+                new Card("تصفير", "مسح الكل", false, () -> { total = 0; top.clear(); queue.clear(); current = null; }));
         }
 
-        private String state(boolean on) { return on ? "تشغيل" : "إيقاف"; }
+        private Card toggle(String title, boolean on, Runnable r) {
+            return new Card(title, on ? "تشغيل" : "إيقاف", on, r);
+        }
 
-        private void add(int x, int y, String label, Runnable action) {
-            addRenderableWidget(Button.builder(Component.literal(label), b -> {
-                action.run();
-                rebuildWidgets();
-            }).bounds(x, y, 200, 20).build());
+        private int cardX(int i) { return width / 2 - 154 + (i % 2) * 158; }
+        private int cardY(int i) { return height / 2 - 82 + (i / 2) * 34; }
+
+        private boolean over(int i, double mx, double my) {
+            return mx >= cardX(i) && mx < cardX(i) + 150 && my >= cardY(i) && my < cardY(i) + 30;
+        }
+
+        @Override
+        public void render(GuiGraphics g, int mx, int my, float delta) {
+            super.render(g, mx, my, delta);
+            g.fill(width / 2 - 162, height / 2 - 106, width / 2 + 162, height / 2 + 94, 0xEE15161C);
+            g.drawCenteredString(font, "STREAMER", width / 2, height / 2 - 98, 0xFFFFC83C);
+            var list = cards();
+            for (int i = 0; i < list.size(); i++) {
+                Card c = list.get(i);
+                int x = cardX(i), y = cardY(i);
+                g.fill(x, y, x + 150, y + 30, over(i, mx, my) ? 0xFF454B66 : 0xFF31364A);
+                g.fill(x, y + 28, x + 150, y + 30, c.on() ? 0xFFFFC83C : 0xFF555A6E);
+                // مفتاح التشغيل
+                g.fill(x + 6, y + 9, x + 30, y + 19, c.on() ? 0xFF35B04A : 0xFF6A6F80);
+                int knob = c.on() ? x + 21 : x + 7;
+                g.fill(knob, y + 10, knob + 8, y + 18, 0xFFFFFFFF);
+                g.drawString(font, c.title(), x + 144 - font.width(c.title()), y + 5, 0xFFFFFFFF);
+                g.drawString(font, c.value(), x + 144 - font.width(c.value()), y + 17, c.on() ? 0xFF7CFF8A : 0xFFB0B4C0);
+            }
+        }
+
+        @Override
+        public boolean mouseClicked(MouseButtonEvent event, boolean doubled) {
+            var list = cards();
+            for (int i = 0; i < list.size(); i++) {
+                if (over(i, event.x(), event.y())) {
+                    list.get(i).action().run();
+                    return true;
+                }
+            }
+            return super.mouseClicked(event, doubled);
         }
     }
 }
