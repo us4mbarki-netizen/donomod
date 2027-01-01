@@ -12,6 +12,12 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.resources.Identifier;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.sounds.SoundEvents;
 
 import java.io.*;
@@ -21,7 +27,13 @@ import java.util.*;
 import java.util.regex.*;
 
 public class DonoMod implements ClientModInitializer {
-    private Pattern pattern;
+    private static final String NAME = "(?<name>[.+*]?\\w{1,16})";
+    private static final String AMOUNT = "\\$? ?(?<amount>\\d[\\d.,]*[KMBkmb]?)";
+    // [^:] يمنع أي لاعب يزوّر تبرع بالشات
+    private final List<Pattern> patterns = new ArrayList<>(List.of(
+        Pattern.compile("^[^:]{0,30}?" + NAME + " (?:has )?(?:paid|sent|gave) you " + AMOUNT, Pattern.CASE_INSENSITIVE),
+        Pattern.compile("^[^:]{0,30}?(?:received|got) " + AMOUNT + " from " + NAME, Pattern.CASE_INSENSITIVE)));
+    private boolean showAlerts = true, showGoal = true, showTop = true, openMenu = false;
     private double goal = 1e9, total = 0;
     private final Map<String, Double> top = new HashMap<>();
     private final Deque<String[]> queue = new ArrayDeque<>();
@@ -34,9 +46,17 @@ public class DonoMod implements ClientModInitializer {
         // GAME = رسائل السيرفر فقط، عشان ما حد يزوّر تبرع من الشات
         ClientReceiveMessageEvents.GAME.register((msg, overlay) -> {
             if (overlay) return;
-            Matcher m = pattern.matcher(msg.getString().replaceAll("§.", ""));
-            if (m.find()) donate(m.group("name"), m.group("amount"));
+            String text = msg.getString().replaceAll("§.", "").trim();
+            for (Pattern pt : patterns) {
+                Matcher m = pt.matcher(text);
+                if (m.find()) { donate(m.group("name"), m.group("amount")); break; }
+            }
         });
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            if (openMenu) { openMenu = false; mc.setScreen(new Menu()); }
+        });
+        ClientCommandRegistrationCallback.EVENT.register((d, a) -> d.register(
+            ClientCommandManager.literal("streamer").executes(c -> { openMenu = true; return 1; })));
         HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("donomod", "hud"), this::draw);
         // /dono اسم مبلغ   للتجربة، مثال: /dono Ali 500K
         ClientCommandRegistrationCallback.EVENT.register((d, a) -> d.register(
@@ -52,7 +72,7 @@ public class DonoMod implements ClientModInitializer {
     private void loadConfig() {
         Path file = FabricLoader.getInstance().getConfigDir().resolve("donomod.properties");
         Properties p = new Properties();
-        p.setProperty("regex", "^You (?:have )?received \\$?(?<amount>[\\d.,]+[KMBkmb]?) from (?<name>\\w+)");
+        p.setProperty("regex", "");
         p.setProperty("goal", "1000000000");
         try {
             if (Files.exists(file)) {
@@ -61,7 +81,9 @@ public class DonoMod implements ClientModInitializer {
                 try (Writer w = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) { p.store(w, "Dono Effects"); }
             }
         } catch (IOException e) { e.printStackTrace(); }
-        pattern = Pattern.compile(p.getProperty("regex"));
+        String custom = p.getProperty("regex", "");
+        // السطر القديم بالإعدادات ما يضر، أي regex غير فاضي ينضاف
+        if (!custom.isBlank()) patterns.add(Pattern.compile(custom));
         goal = Double.parseDouble(p.getProperty("goal"));
     }
 
@@ -96,20 +118,21 @@ public class DonoMod implements ClientModInitializer {
         var font = Minecraft.getInstance().font;
         int cx = g.guiWidth() / 2;
 
-        // هدف البث
-        double ratio = Math.min(1, total / goal);
-        g.fill(cx - 90, 4, cx + 90, 30, 0xAA000000);
-        g.drawCenteredString(font, "STREAM GOAL", cx, 7, 0xFFFFD54A);
-        g.fill(cx - 86, 18, cx - 86 + (int) (172 * ratio), 28, 0xFFE8A321);
-        g.drawCenteredString(font, fmt(total) + " / " + fmt(goal) + "  " + (int) (ratio * 100) + "%", cx, 19, 0xFFFFFFFF);
-
-        // أكبر الداعمين
-        g.fill(4, 4, 104, 54, 0xAA000000);
-        g.drawCenteredString(font, "أكبر الداعمين", 54, 7, 0xFFFFD54A);
-        var best = top.entrySet().stream()
-            .sorted(Map.Entry.<String, Double>comparingByValue().reversed()).limit(3).toList();
-        for (int i = 0; i < best.size(); i++)
-            g.drawString(font, (i + 1) + ". " + best.get(i).getKey() + " $" + fmt(best.get(i).getValue()), 8, 19 + i * 11, 0xFFFFFFFF);
+        if (showGoal) {
+            double ratio = Math.min(1, total / goal);
+            g.fill(cx - 90, 40, cx + 90, 66, 0xAA000000);
+            g.drawCenteredString(font, "STREAM GOAL", cx, 43, 0xFFFFD54A);
+            g.fill(cx - 86, 54, cx - 86 + (int) (172 * ratio), 64, 0xFFE8A321);
+            g.drawCenteredString(font, fmt(total) + " / " + fmt(goal) + "  " + (int) (ratio * 100) + "%", cx, 55, 0xFFFFFFFF);
+        }
+        if (showTop) {
+            g.fill(4, 14, 120, 64, 0xAA000000);
+            g.drawCenteredString(font, "أكبر الداعمين", 62, 17, 0xFFFFD54A);
+            var best = top.entrySet().stream()
+                .sorted(Map.Entry.<String, Double>comparingByValue().reversed()).limit(3).toList();
+            for (int i = 0; i < best.size(); i++)
+                g.drawString(font, (i + 1) + ". " + best.get(i).getKey() + " $" + fmt(best.get(i).getValue()), 8, 29 + i * 11, 0xFFFFFFFF);
+        }
 
         // التنبيه الكبير، واحد ورا الثاني
         long now = System.currentTimeMillis();
@@ -119,13 +142,53 @@ public class DonoMod implements ClientModInitializer {
             start = now;
             effects(Double.parseDouble(current[2]));
         }
-        float scale = 1f + 2f * Math.min(1f, (now - start) / 300f);
+        if (!showAlerts) return;
+        float t = (now - start) / 1000f;
+        int cy = g.guiHeight() / 2 - 20;
+        // الصندوق يقفز ويكبر
+        float pop = Math.min(1f, t / 0.35f);
+        float size = 3f * pop + (float) Math.sin(pop * Math.PI) * 1.2f;
         var pose = g.pose();
+        // عملات تتطاير من الصندوق
+        ItemStack coin = new ItemStack(Items.GOLD_INGOT);
+        for (int i = 0; i < 18; i++) {
+            float life = (t * 0.9f + i * 0.137f) % 1.3f;
+            float vx = (i - 8.5f) * 11f, vy = -110f - (i * 37 % 60);
+            g.renderItem(coin, cx + (int) (vx * life) - 8, cy + (int) (vy * life + 130f * life * life) - 8);
+        }
         pose.pushMatrix();
-        pose.translate(cx, g.guiHeight() / 3f);
-        pose.scale(scale, scale);
-        g.drawCenteredString(font, "$" + current[1], 0, -5, 0xFFFFD700);
+        pose.translate(cx, cy);
+        pose.scale(size, size);
+        g.renderItem(new ItemStack(Items.CHEST), -8, -8);
         pose.popMatrix();
-        g.drawCenteredString(font, "+ " + current[0], cx, g.guiHeight() / 3 + 22, 0xFFFFFFFF);
+        pose.pushMatrix();
+        pose.translate(cx, cy - 48 + (float) Math.sin(t * 5) * 4);
+        pose.scale(3f * pop, 3f * pop);
+        g.drawCenteredString(font, "$" + current[1], 0, -4, 0xFFFFD700);
+        pose.popMatrix();
+        g.drawCenteredString(font, "+ " + current[0], cx, cy + 32, 0xFFFFFFFF);
+    }
+
+    private class Menu extends Screen {
+        Menu() { super(Component.literal("Streamer")); }
+
+        @Override
+        protected void init() {
+            int x = width / 2 - 100, y = height / 2 - 60;
+            add(x, y, "التنبيهات: " + state(showAlerts), () -> showAlerts = !showAlerts);
+            add(x, y + 24, "هدف البث: " + state(showGoal), () -> showGoal = !showGoal);
+            add(x, y + 48, "أكبر الداعمين: " + state(showTop), () -> showTop = !showTop);
+            add(x, y + 72, "تصفير المجموع", () -> { total = 0; top.clear(); queue.clear(); current = null; });
+            add(x, y + 96, "تجربة", () -> donate("Test", "500K"));
+        }
+
+        private String state(boolean on) { return on ? "تشغيل" : "إيقاف"; }
+
+        private void add(int x, int y, String label, Runnable action) {
+            addRenderableWidget(Button.builder(Component.literal(label), b -> {
+                action.run();
+                rebuildWidgets();
+            }).bounds(x, y, 200, 20).build());
+        }
     }
 }
